@@ -24,11 +24,11 @@ jobs:
           port: ${{ secrets.VPS_PORT }}
           script: |
             echo "=== Pulling latest code ==="
-            cd /home/prahlad/assessment-platform
+            cd /var/www/projects/assessment-platform
             git pull origin main
 
             echo "=== Installing backend dependencies ==="
-            cd /home/prahlad/assessment-platform/assessment-backend
+            cd /var/www/projects/assessment-platform/assessment-backend
             npm install --omit=dev
 
             echo "=== Restarting API with PM2 ==="
@@ -72,7 +72,7 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
           source: "assessment-frontend/dist/*"
-          target: "/home/prahlad/assessment-platform/assessment-frontend/"
+          target: "/var/www/projects/assessment-platform/assessment-frontend/"
           strip_components: 1
 
       - name: Reload Nginx
@@ -121,7 +121,7 @@ jobs:
           key: ${{ secrets.VPS_SSH_KEY }}
           port: ${{ secrets.VPS_PORT }}
           source: "assessment-admin/dist/*"
-          target: "/home/prahlad/assessment-platform/assessment-admin/"
+          target: "/var/www/projects/assessment-platform/assessment-admin/"
           strip_components: 1
 
       - name: Reload Nginx
