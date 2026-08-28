@@ -9,7 +9,7 @@ Three projects, meant to run together:
 | `assessment-frontend` | Vue 3 candidate app — the actual timed exam-taking experience, proctored | 5173 (conflicts with admin — see below) |
 
 Each folder has its own detailed README. This file is just the "how do these three talk to
-each other" map.
+each others" map.
 
 ## Quickest path to a working exam
 
