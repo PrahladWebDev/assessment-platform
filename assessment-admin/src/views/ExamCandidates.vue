@@ -94,8 +94,11 @@ function onCandidateUpdate(evt) {
   }
   if (evt.kind === 'submitted' || evt.kind === 'graded') {
     const row = submissionsByCandidate.value[candidate.email];
+    if (row && evt.kind === 'submitted') row.gradingStatus = 'pending';
+    if (row && evt.gradingStatus) row.gradingStatus = evt.gradingStatus;
     if (row && evt.totalMarksAwarded !== undefined) {
       row.marksAwarded = evt.totalMarksAwarded;
+      if (evt.totalMarksPossible !== undefined) row.marksPossible = evt.totalMarksPossible;
       row.percentage = row.marksPossible ? Math.round((evt.totalMarksAwarded / row.marksPossible) * 1000) / 10 : 0;
     }
   }
@@ -134,6 +137,7 @@ function onTabChange(val) {
 
 function scoreFor(candidate) {
   const row = submissionsByCandidate.value[candidate.email];
+  if (row?.gradingStatus === 'pending') return 'Grading…';
   if (!row || row.marksPossible === 0) return '—';
   return `${row.marksAwarded} / ${row.marksPossible} (${row.percentage}%)`;
 }
@@ -225,12 +229,12 @@ async function openGrading(candidate) {
   }
 }
 
-const gradableAnswers = computed(() =>
-  (gradingSubmission.value?.answers || []).filter((a) => ['subjective', 'file_upload'].includes(a.type))
-);
-const otherAnswers = computed(() =>
-  (gradingSubmission.value?.answers || []).filter((a) => !['subjective', 'file_upload'].includes(a.type))
-);
+// Fill-in-the-blank is auto-graded but stays editable here, so a valid answer the exact
+// match didn't recognize can be corrected. Anything else the auto-grader gave up on
+// (needsManualGrading) shows up too.
+const isGradable = (a) => a.needsManualGrading || a.gradedByHand || ['subjective', 'file_upload', 'fill_blank'].includes(a.type);
+const gradableAnswers = computed(() => (gradingSubmission.value?.answers || []).filter((a) => a.question && isGradable(a)));
+const otherAnswers = computed(() => (gradingSubmission.value?.answers || []).filter((a) => !a.question || !isGradable(a)));
 
 async function saveGrade(answer) {
   const questionId = answer.question?._id;
@@ -247,6 +251,7 @@ async function saveGrade(answer) {
     answer.isCorrect = res.marksAwarded >= (answer.question.marks || 0);
     answer.gradedAt = new Date().toISOString();
     answer.needsManualGrading = false;
+    answer.gradedByHand = true; // keep it in this list instead of moving it on save
     if (gradingSubmission.value) gradingSubmission.value.submission.totalMarksAwarded = res.totalMarksAwarded;
 
     const row = submissionsByCandidate.value[gradingCandidate.value.email];
@@ -389,8 +394,11 @@ function downloadAnswerFile(answer) {
         <v-card-text style="max-height: 70vh">
           <p v-if="loadingSubmission" class="text-medium-emphasis">Loading submission…</p>
           <template v-else-if="gradingSubmission">
+            <v-alert v-if="gradingSubmission.submission?.gradingStatus === 'pending'" type="info" variant="tonal" density="compact" class="mb-4">
+              Automatic grading is still running, so the total may change. If the code runner is down, it retries every minute.
+            </v-alert>
             <p v-if="gradableAnswers.length === 0" class="text-medium-emphasis">
-              No subjective or file-upload answers need manual grading for this candidate.
+              No answers need manual grading for this candidate.
             </p>
 
             <v-card
@@ -414,11 +422,9 @@ function downloadAnswerFile(answer) {
 
               <div class="mb-3">
                 <div class="text-caption text-medium-emphasis">Candidate's answer</div>
-                <div v-if="answer.type === 'subjective'" class="text-body-2" style="white-space: pre-wrap">
-                  {{ answer.textAnswer || '(no answer submitted)' }}
-                </div>
+                <pre v-if="answer.type === 'coding'" class="text-body-2" style="white-space: pre-wrap">{{ answer.code }}</pre>
                 <v-btn
-                  v-else
+                  v-else-if="answer.type === 'file_upload'"
                   size="small"
                   variant="tonal"
                   prepend-icon="mdi-download"
@@ -427,6 +433,9 @@ function downloadAnswerFile(answer) {
                 >
                   {{ answer.fileUrl ? 'Download submitted file' : 'No file submitted' }}
                 </v-btn>
+                <div v-else class="text-body-2" style="white-space: pre-wrap">
+                  {{ answer.textAnswer || '(no answer submitted)' }}
+                </div>
               </div>
 
               <div class="d-flex ga-3 align-start flex-wrap">

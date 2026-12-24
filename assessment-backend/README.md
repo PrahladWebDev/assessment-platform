@@ -120,15 +120,15 @@ Server starts on `http://localhost:5000`. Health check: `GET /api/health`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| POST | `/api/auth/register` | Create an admin account |
+| POST | `/api/auth/register` | Create an admin account (superadmin only) |
 | POST | `/api/auth/login` | Get a JWT |
 | GET  | `/api/auth/me` | Current admin profile |
 | POST | `/api/questions` | Create a question |
 | GET  | `/api/questions` | List/search questions (`?type=&tag=&difficulty=&search=`) |
 | GET/PUT/DELETE | `/api/questions/:id` | Read/update/delete a question |
 | POST | `/api/exams` | Create an exam |
-| GET  | `/api/exams` | List your exams |
-| GET/PUT | `/api/exams/:id` | Read/update an exam |
+| GET  | `/api/exams` | List your exams (all exams for a superadmin) |
+| GET/PUT/DELETE | `/api/exams/:id` | Read/update/delete an exam. Every `/api/exams/:id/...` route is limited to its creator or a superadmin. Sending `questions` in a PUT replaces the attached list. |
 | POST | `/api/exams/:id/questions` | Attach questions `{ questionIds: [...] }` |
 | POST | `/api/exams/:id/candidates` | Invite candidates `{ candidates: [{name,email}] }` → returns tokenized links |
 | GET  | `/api/exams/:id/candidates` | Candidate progress overview |
@@ -137,10 +137,15 @@ Server starts on `http://localhost:5000`. Health check: `GET /api/health`.
 
 | Method | Path | Purpose |
 |---|---|---|
-| GET  | `/api/exam/:token` | Fetch exam + candidate-safe questions |
+| GET  | `/api/exam/:token` | Fetch exam + candidate-safe questions, saved answers and the deadline |
 | POST | `/api/exam/:token/run` | Run code against visible test cases (not scored) |
 | POST | `/api/exam/:token/answers` | Autosave one answer |
-| POST | `/api/exam/:token/submit` | Finalize — grades everything, locks submission |
+| POST | `/api/exam/:token/submit` | Lock the submission; grading then runs in the background |
+
+Once an exam is over, candidate routes answer `403` with `code: "EXAM_ENDED"`.
+
+Fill-in-the-blank answers are compared ignoring case and extra spaces; separate accepted
+alternatives with `|` in the expected answer (`colour|color`).
 
 ## Example: creating a coding question
 
@@ -173,9 +178,9 @@ separate slices — happy to build the next one when you're ready.
 
 ## Known trade-offs to revisit before production
 
-- No queue/worker (e.g. BullMQ) yet for the actual submit grading loop — for large
-  exams with many test cases per candidate, move `submitExam`'s grading loop to a
-  background job so the HTTP request doesn't block on N sequential compiler calls.
+- Grading runs in the background inside the API process (`submissionService.js`), and
+  `jobs/examSweep.js` retries unfinished grading and submits timed-out attempts every minute.
+  Running several API instances would need a real queue (e.g. BullMQ) instead.
 - Recordings and file-upload answers are stored on local disk under `src/uploads/`.
   Fine for a single VPS deployment; move to S3/object storage (swap `multer.diskStorage`
   for `multer-s3`) before scaling past one server or wanting durability independent of

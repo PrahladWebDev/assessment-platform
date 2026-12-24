@@ -29,6 +29,9 @@ COMPILER_BASE_URL=https://your-compiler-service.example.com
 COMPILER_API_KEY=<your compiler service's key>
 CORS_ORIGIN=http://localhost:5174
 
+# Recordings are deleted this many hours after upload
+RECORDING_RETENTION_HOURS=24
+
 # Optional — leave as-is / unset to run without Redis
 REDIS_URL=redis://127.0.0.1:6379
 REPORT_CACHE_TTL_SECONDS=15
@@ -42,6 +45,13 @@ npm run seed:admin -- "Your Name" you@example.com "StrongPassword123!"
 npm run dev
 ```
 
+- `seed:admin` creates a **superadmin**, who sees every exam and can add other admins
+  (`POST /api/auth/register`). Those admins only see and manage their own exams; the question
+  bank is shared, but a question can only be changed by whoever created it.
+- Change a password with `npm run admin:password -- you@example.com "NewPassword"`, or lock an
+  account with `npm run admin:password -- you@example.com --disable`.
+- Tests: `npm test` (needs a MongoDB on `127.0.0.1:27017`, or set `TEST_MONGO_URI`; it uses
+  its own database, which it wipes).
 - Server: `http://localhost:5000`
 - Health check: `GET /api/health`
 - Uploaded recordings and file-upload answers land under `assessment-backend/src/uploads/` —
@@ -87,19 +97,23 @@ follow the per-candidate link the admin app generates (see below), which already
      is saved.
 3. **Create an exam** — `Exams → New exam`. Set duration, proctoring requirements
    (webcam/screen recording, fullscreen, violation threshold), attach questions from the
-   bank, save.
+   bank, save. Question-level negative marks only count if **Enable negative marking** is
+   ticked. Setting the status to **Closed** stops new candidates from starting; those already
+   inside can finish.
 4. **Invite candidates** — on the exam's page, paste `Name, email` (one per line) into
    the invite box and send. You get back a tokenized link per candidate — copy it and
    send it to them however you normally would (email, Slack, etc.). There's no
    candidate login; the link *is* the credential.
 5. **Candidate takes the exam** — they open their link in the candidate app, grant
    webcam/screen/fullscreen permissions on the readiness screen, and work through the
-   questions. Progress autosaves as they go; the timer counts down server-side.
+   questions. Progress autosaves as they go; the server enforces the time limit and submits
+   whatever was saved when it runs out, even if their browser is closed.
 6. **Watch it happen live** — back in the admin app, `Exam → Candidates` updates in
    real time (no refresh needed) as candidates start, answer questions, trip a
    violation, or submit.
 7. **Grade what needs a human** — once a candidate has submitted, click **Grade** on
-   their row to open subjective/file-upload answers with the model answer alongside,
+   their row to open subjective/file-upload answers with the model answer alongside
+   (fill-in-the-blank is auto-graded, but you can correct it here),
    enter marks + optional feedback, save. The total recalculates immediately.
 8. **Review results** — the **Question analysis** tab shows pass rate per question
    across everyone (useful for spotting a broken or trivial question), and

@@ -1,6 +1,18 @@
 const asyncHandler = require('express-async-handler');
 const Question = require('../models/Question');
+const { canAccess } = require('../middleware/examAccess');
 const { exportToXlsxBuffer, exportToCsvBuffer, looksLikeCorruptedVersion } = require('../services/bulkImportService');
+
+// The bank is shared, so every admin can read and reuse any question, but only its
+// creator (or a superadmin) may change or delete it.
+async function findEditableQuestion(req) {
+  const question = await Question.findById(req.params.id);
+  if (!question) throw Object.assign(new Error('Question not found.'), { status: 404 });
+  if (!canAccess(req.user, question)) {
+    throw Object.assign(new Error('Only the admin who created this question can change it.'), { status: 403 });
+  }
+  return question;
+}
 
 // Shared by createQuestion/updateQuestion — catches a manually-typed or pasted-from-a-
 // spreadsheet version string that's actually a corrupted date serial (see
@@ -68,24 +80,19 @@ const getQuestion = asyncHandler(async (req, res) => {
 // PUT /api/questions/:id
 const updateQuestion = asyncHandler(async (req, res) => {
   assertValidStarterCodeVersions(req.body);
-  const question = await Question.findByIdAndUpdate(req.params.id, req.body, {
+  const existing = await findEditableQuestion(req);
+  const { createdBy, ...changes } = req.body; // ownership can't be reassigned
+  const question = await Question.findByIdAndUpdate(existing._id, changes, {
     new: true,
     runValidators: true,
   });
-  if (!question) {
-    res.status(404);
-    throw new Error('Question not found.');
-  }
   res.json(question);
 });
 
 // DELETE /api/questions/:id
 const deleteQuestion = asyncHandler(async (req, res) => {
-  const question = await Question.findByIdAndDelete(req.params.id);
-  if (!question) {
-    res.status(404);
-    throw new Error('Question not found.');
-  }
+  const question = await findEditableQuestion(req);
+  await question.deleteOne();
   res.status(204).send();
 });
 

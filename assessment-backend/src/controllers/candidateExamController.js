@@ -1,8 +1,18 @@
 const asyncHandler = require('express-async-handler');
+const fs = require('fs/promises');
+const path = require('path');
 const Question = require('../models/Question');
 const Candidate = require('../models/Candidate');
 const Submission = require('../models/Submission');
-const { runAgainstTestCase, scoreCodingAnswer, toCandidateSafeResults } = require('../services/judgeService');
+const { runAgainstTestCase, toCandidateSafeResults } = require('../services/judgeService');
+const {
+  FINISHED_STATUSES,
+  getDeadline,
+  hasContent,
+  saveDraftAnswer,
+  finalizeSubmission,
+} = require('../services/submissionService');
+const { UPLOAD_ROOT: ANSWER_ROOT } = require('../middleware/uploadAnswer');
 const { emitCandidateUpdate } = require('../realtime/socket');
 const { invalidateReportCache } = require('../services/reportCache');
 
@@ -33,19 +43,29 @@ const verifyEmail = asyncHandler(async (req, res) => {
 });
 
 // GET /api/exam/:token
-// Returns the exam with candidate-safe questions (no hidden test cases, no answer keys).
+// Returns the exam with candidate-safe questions (no hidden test cases, no answer keys)
+// plus everything already saved, so a refresh or a new browser resumes where they left off.
 const getExamForCandidate = asyncHandler(async (req, res) => {
-  const { exam, candidate } = req;
+  const { exam } = req;
 
-  if (candidate.status === 'invited') {
-    candidate.status = 'started';
-    candidate.startedAt = new Date();
-    await candidate.save();
+  // Conditional on startedAt so two tabs opening at once can't restart the clock.
+  const justStarted = await Candidate.findOneAndUpdate(
+    { _id: req.candidate._id, startedAt: null },
+    { $set: { status: 'started', startedAt: new Date() } },
+    { new: true }
+  );
+  const candidate = justStarted || (await Candidate.findById(req.candidate._id));
+  if (justStarted) {
     emitCandidateUpdate(exam._id, 'status', { candidateId: candidate._id, status: candidate.status });
   }
 
-  const questions = await Question.find({ _id: { $in: exam.questions } });
-  const safeQuestions = questions.map((q) => q.toCandidateSafeJSON());
+  const [found, submission] = await Promise.all([
+    Question.find({ _id: { $in: exam.questions } }),
+    Submission.findOne({ exam: exam._id, candidate: candidate._id }),
+  ]);
+  // $in returns questions in arbitrary order; keep the order the admin chose.
+  const byId = new Map(found.map((q) => [String(q._id), q]));
+  const questions = exam.questions.map((id) => byId.get(String(id))).filter(Boolean);
 
   res.json({
     exam: {
@@ -60,8 +80,21 @@ const getExamForCandidate = asyncHandler(async (req, res) => {
       name: candidate.name,
       status: candidate.status,
       startedAt: candidate.startedAt,
+      violationCount: candidate.violationCount,
     },
-    questions: safeQuestions,
+    // The client counts down from these two, so a wrong clock on its machine doesn't matter.
+    deadline: getDeadline(exam, candidate),
+    serverTime: new Date(),
+    questions: questions.map((q) => q.toCandidateSafeJSON()),
+    answers: (submission?.answers || []).map((a) => ({
+      questionId: a.question,
+      selectedOptionIds: a.selectedOptionIds,
+      textAnswer: a.textAnswer || '',
+      code: a.code || '',
+      language: a.language || '',
+      fileUrl: a.fileUrl || '',
+      originalName: a.originalName || '',
+    })),
   });
 });
 
@@ -105,6 +138,24 @@ const runCode = asyncHandler(async (req, res) => {
   res.json({ results: toCandidateSafeResults(results) });
 });
 
+// Sent when an autosave/upload loses the race against submission.
+function rejectFinished(res) {
+  return res.status(403).json({ message: 'This exam has already been submitted.', code: 'EXAM_ENDED' });
+}
+
+// Shared by autosave and file upload once an answer has been stored.
+async function afterAnswerSaved(exam, candidate, submission) {
+  // Conditional, so a late autosave can never flip a submitted candidate back to in progress.
+  await Candidate.updateOne({ _id: candidate._id, status: 'started' }, { $set: { status: 'in_progress' } });
+  emitCandidateUpdate(exam._id, 'progress', {
+    candidateId: candidate._id,
+    status: 'in_progress',
+    answeredCount: submission.answers.filter(hasContent).length,
+    totalQuestions: exam.questions.length,
+  });
+  await invalidateReportCache(exam._id);
+}
+
 // POST /api/exam/:token/answers
 // Autosave a single answer (any question type) without finalizing the submission.
 const saveAnswer = asyncHandler(async (req, res) => {
@@ -122,219 +173,89 @@ const saveAnswer = asyncHandler(async (req, res) => {
     throw new Error('Question not found.');
   }
 
-  let submission = await Submission.findOne({ exam: exam._id, candidate: candidate._id });
-  if (!submission) {
-    submission = await Submission.create({ exam: exam._id, candidate: candidate._id, answers: [] });
-  }
-  if (submission.isFinal) {
-    res.status(403);
-    throw new Error('This exam has already been submitted.');
-  }
+  const submission = await saveDraftAnswer({ exam, candidate, question, fields: draftFields(question, payload) });
+  if (!submission) return rejectFinished(res);
 
-  const answerData = buildDraftAnswer(question, payload);
-  const idx = submission.answers.findIndex((a) => String(a.question) === String(questionId));
-  if (idx >= 0) submission.answers[idx] = { ...submission.answers[idx].toObject(), ...answerData };
-  else submission.answers.push(answerData);
-
-  const statusChanged = candidate.status === 'started';
-  if (statusChanged) candidate.status = 'in_progress';
-  await Promise.all([submission.save(), candidate.save()]);
-
-  const answeredCount = submission.answers.filter((a) => hasContent(a)).length;
-  emitCandidateUpdate(exam._id, 'progress', {
-    candidateId: candidate._id,
-    status: candidate.status,
-    answeredCount,
-    totalQuestions: exam.questions.length,
-  });
-  await invalidateReportCache(exam._id);
-
+  await afterAnswerSaved(exam, candidate, submission);
   res.json({ saved: true });
 });
 
-function hasContent(answer) {
-  return (
-    (answer.selectedOptionIds && answer.selectedOptionIds.length > 0) ||
-    (answer.textAnswer && answer.textAnswer.trim().length > 0) ||
-    (answer.code && answer.code.trim().length > 0) ||
-    !!answer.fileUrl
-  );
+function draftFields(question, payload) {
+  const text = (v) => (typeof v === 'string' ? v : '');
+  switch (question.type) {
+    case 'mcq':
+    case 'multi_select':
+    case 'true_false': {
+      const selected = Array.isArray(payload.selectedOptionIds) ? payload.selectedOptionIds.map(String) : [];
+      return { selectedOptionIds: question.options.map((o) => o._id).filter((id) => selected.includes(String(id))) };
+    }
+    case 'fill_blank':
+    case 'subjective':
+      return { textAnswer: text(payload.textAnswer) };
+    case 'coding': {
+      const language = text(payload.language);
+      if (language && question.allowedLanguages?.length && !question.allowedLanguages.includes(language)) {
+        throw badRequest(`Language "${language}" is not allowed for this question.`);
+      }
+      return { code: text(payload.code), language };
+    }
+    default:
+      // Never accept a fileUrl from the client: it could point at someone else's upload.
+      throw badRequest('Files must be sent through the upload endpoint.');
+  }
+}
+
+function badRequest(message) {
+  return Object.assign(new Error(message), { status: 400 });
 }
 
 // POST /api/exam/:token/upload  (multipart: file, questionId)
-// Handles the actual file for a `file_upload` question — previously the schema had a
-// `fileUrl` field but nothing ever populated it. The file is written to disk by the
-// uploadAnswer multer middleware before this handler runs; here we just record a
-// reference to it on the (draft) submission, same as any other autosaved answer.
+// The file is written to disk by the uploadAnswer multer middleware before this handler
+// runs; here we record a reference to it on the (draft) submission. A rejected upload and
+// a replaced file are both deleted, so a candidate holds at most one file per question.
 const uploadAnswerFile = asyncHandler(async (req, res) => {
   const { exam, candidate } = req;
   const { questionId } = req.body;
 
-  if (!req.file) {
-    res.status(400);
-    throw new Error('No file uploaded. Attach it as "file".');
-  }
-  if (!exam.questions.map(String).includes(String(questionId))) {
-    res.status(400);
-    throw new Error('Question does not belong to this exam.');
-  }
+  if (!req.file) throw badRequest('No file uploaded. Attach it as "file".');
 
-  const question = await Question.findById(questionId);
-  if (!question || question.type !== 'file_upload') {
-    res.status(400);
-    throw new Error('Not a file-upload question.');
-  }
-
-  let submission = await Submission.findOne({ exam: exam._id, candidate: candidate._id });
-  if (!submission) {
-    submission = await Submission.create({ exam: exam._id, candidate: candidate._id, answers: [] });
-  }
-  if (submission.isFinal) {
-    res.status(403);
-    throw new Error('This exam has already been submitted.');
-  }
-
-  // Stored as a stable "candidateId/filename" reference rather than a public URL — the
-  // actual bytes are only reachable through the authenticated admin download route.
-  const fileUrl = `${candidate._id}/${req.file.filename}`;
-
-  const answerData = { question: question._id, type: 'file_upload', fileUrl, originalName: req.file.originalname };
-  const idx = submission.answers.findIndex((a) => String(a.question) === String(questionId));
-  if (idx >= 0) submission.answers[idx] = { ...submission.answers[idx].toObject(), ...answerData };
-  else submission.answers.push(answerData);
-
-  if (candidate.status === 'started') candidate.status = 'in_progress';
-  await Promise.all([submission.save(), candidate.save()]);
-
-  res.json({ uploaded: true, fileUrl, originalName: req.file.originalname });
-});
-
-function buildDraftAnswer(question, payload) {
-  const base = { question: question._id, type: question.type };
-  switch (question.type) {
-    case 'mcq':
-    case 'multi_select':
-    case 'true_false':
-      return { ...base, selectedOptionIds: payload.selectedOptionIds || [] };
-    case 'fill_blank':
-    case 'subjective':
-      return { ...base, textAnswer: payload.textAnswer || '' };
-    case 'coding':
-      return { ...base, code: payload.code || '', language: payload.language || '' };
-    case 'file_upload':
-      return { ...base, fileUrl: payload.fileUrl || '' };
-    default:
-      return base;
-  }
-}
-
-// Shared by the explicit "Submit exam" button and by violation-triggered auto-submit,
-// so both paths grade identically and can't diverge.
-async function finalizeSubmission({ exam, candidate, statusOnFinish }) {
-  const submission = await Submission.findOne({ exam: exam._id, candidate: candidate._id });
-  if (!submission) {
-    const err = new Error('No answers found to submit.');
-    err.status = 400;
-    throw err;
-  }
-  if (submission.isFinal) {
-    return submission; // already graded (e.g. violation auto-submit racing the submit button)
-  }
-
-  const questions = await Question.find({ _id: { $in: exam.questions } });
-  const questionMap = new Map(questions.map((q) => [String(q._id), q]));
-
-  let totalAwarded = 0;
-  let totalPossible = 0;
-
-  for (const answer of submission.answers) {
-    const question = questionMap.get(String(answer.question));
-    if (!question) continue;
-    totalPossible += question.marks;
-
-    if (question.type === 'coding' && answer.code) {
-      // eslint-disable-next-line no-await-in-loop
-      const result = await scoreCodingAnswer({
-        language: answer.language,
-        version: resolveVersion(question, answer.language),
-        code: answer.code,
-        question,
-      });
-      answer.testCaseResults = result.testCaseResults;
-      answer.passedCount = result.passedCount;
-      answer.totalCount = result.totalCount;
-      answer.marksAwarded = result.marksAwarded;
-      answer.isCorrect = result.isCorrect;
-      answer.gradedAt = new Date();
-      totalAwarded += result.marksAwarded;
-    } else if (['mcq', 'multi_select', 'true_false'].includes(question.type)) {
-      const graded = gradeObjective(question, answer);
-      answer.marksAwarded = graded.marksAwarded;
-      answer.isCorrect = graded.isCorrect;
-      answer.gradedAt = new Date();
-      totalAwarded += graded.marksAwarded;
+  let stored = false;
+  try {
+    if (!exam.questions.map(String).includes(String(questionId))) {
+      throw badRequest('Question does not belong to this exam.');
     }
-    // subjective / file_upload: left ungraded (marksAwarded stays 0) for manual review
+    const question = await Question.findById(questionId);
+    if (!question || question.type !== 'file_upload') throw badRequest('Not a file-upload question.');
+
+    const before = await Submission.findOne({ exam: exam._id, candidate: candidate._id });
+    const previousUrl = before?.answers.find((a) => String(a.question) === String(questionId))?.fileUrl;
+
+    // Stored as a stable "candidateId/filename" reference rather than a public URL — the
+    // actual bytes are only reachable through the authenticated admin download route.
+    const fileUrl = `${candidate._id}/${req.file.filename}`;
+    const { originalname: originalName } = req.file;
+    const submission = await saveDraftAnswer({ exam, candidate, question, fields: { fileUrl, originalName } });
+    if (!submission) return rejectFinished(res);
+    stored = true;
+
+    if (previousUrl && previousUrl !== fileUrl && previousUrl.startsWith(`${candidate._id}/`)) {
+      const previousPath = path.join(ANSWER_ROOT, String(candidate._id), path.basename(previousUrl));
+      await fs.rm(previousPath, { force: true });
+    }
+
+    await afterAnswerSaved(exam, candidate, submission);
+    return res.json({ uploaded: true, fileUrl, originalName });
+  } finally {
+    if (!stored) await fs.rm(req.file.path, { force: true });
   }
-
-  submission.totalMarksAwarded = Math.round(totalAwarded * 100) / 100;
-  submission.totalMarksPossible = totalPossible;
-  submission.submittedAt = new Date();
-  submission.isFinal = true;
-
-  candidate.status = statusOnFinish;
-  candidate.submittedAt = new Date();
-
-  await Promise.all([submission.save(), candidate.save()]);
-  await invalidateReportCache(exam._id);
-  emitCandidateUpdate(exam._id, 'submitted', {
-    candidateId: candidate._id,
-    status: candidate.status,
-    totalMarksAwarded: submission.totalMarksAwarded,
-    totalMarksPossible: submission.totalMarksPossible,
-  });
-  return submission;
-}
+});
 
 // POST /api/exam/:token/submit
+// Locks the exam immediately; grading continues in the background (submissionService.js).
 const submitExam = asyncHandler(async (req, res) => {
-  const { exam, candidate } = req;
-
-  if (candidate.status === 'submitted' || candidate.status === 'auto_submitted') {
-    res.status(403);
-    throw new Error('This exam has already been submitted.');
-  }
-
-  const submission = await finalizeSubmission({ exam, candidate, statusOnFinish: 'submitted' });
-
-  res.json({
-    submitted: true,
-    totalMarksAwarded: submission.totalMarksAwarded,
-    totalMarksPossible: submission.totalMarksPossible,
-  });
+  await finalizeSubmission({ exam: req.exam, candidate: req.candidate, statusOnFinish: 'submitted' });
+  res.json({ submitted: true });
 });
-
-function resolveVersion(question, language) {
-  const entry = question.starterCode.find((s) => s.language === language);
-  return entry?.version || 'latest';
-}
-
-function gradeObjective(question, answer) {
-  const correctIds = question.options
-    .filter((o) => o.isCorrect)
-    .map((o) => String(o._id))
-    .sort();
-  const selectedIds = (answer.selectedOptionIds || []).map(String).sort();
-
-  const isCorrect =
-    correctIds.length === selectedIds.length && correctIds.every((id, i) => id === selectedIds[i]);
-
-  let marksAwarded = isCorrect ? question.marks : 0;
-  if (!isCorrect && question.negativeMarks > 0 && selectedIds.length > 0) {
-    marksAwarded = -question.negativeMarks;
-  }
-  return { isCorrect, marksAwarded };
-}
 
 // POST /api/exam/:token/violations
 // Logs a proctoring violation (fullscreen exit, tab switch, screen-share stopped, etc).
@@ -357,21 +278,22 @@ const logViolation = asyncHandler(async (req, res) => {
     throw new Error(`Invalid violation type. Must be one of: ${allowedTypes.join(', ')}`);
   }
 
-  if (['submitted', 'auto_submitted'].includes(candidate.status)) {
-    return res.json({ logged: false, autoSubmitted: false, reason: 'already_submitted' });
-  }
-
-  candidate.violations.push({ type, meta });
-  candidate.violationCount += 1;
-  await candidate.save();
+  // Atomic, so violations reported at the same moment are all counted.
+  const updated = await Candidate.findOneAndUpdate(
+    { _id: candidate._id, status: { $nin: FINISHED_STATUSES } },
+    { $push: { violations: { type, meta } }, $inc: { violationCount: 1 } },
+    { new: true, runValidators: true }
+  );
+  if (!updated) return rejectFinished(res);
+  const { violationCount } = updated;
 
   const threshold = exam.proctoring?.maxViolations ?? 3;
-  const shouldAutoSubmit = threshold > 0 && candidate.violationCount >= threshold;
+  const shouldAutoSubmit = threshold > 0 && violationCount >= threshold;
 
   emitCandidateUpdate(exam._id, 'violation', {
     candidateId: candidate._id,
     type,
-    violationCount: candidate.violationCount,
+    violationCount,
     threshold,
   });
   await invalidateReportCache(exam._id);
@@ -382,7 +304,7 @@ const logViolation = asyncHandler(async (req, res) => {
 
   res.json({
     logged: true,
-    violationCount: candidate.violationCount,
+    violationCount,
     threshold,
     autoSubmitted: shouldAutoSubmit,
   });
@@ -398,14 +320,20 @@ const recordingHeartbeat = asyncHandler(async (req, res) => {
   const webcamActive = !!req.body.webcamActive;
   const screenActive = !!req.body.screenActive;
 
-  candidate.recording = { webcamActive, screenActive, lastHeartbeatAt: new Date() };
-  await candidate.save();
+  const lastHeartbeatAt = new Date();
+  // timestamps: false — updatedAt decides how long after submission recordings are still
+  // accepted (candidateAuth.js), and heartbeats must not keep extending that.
+  await Candidate.updateOne(
+    { _id: candidate._id },
+    { $set: { recording: { webcamActive, screenActive, lastHeartbeatAt } } },
+    { timestamps: false }
+  );
 
   emitCandidateUpdate(exam._id, 'recording', {
     candidateId: candidate._id,
     webcamActive,
     screenActive,
-    lastHeartbeatAt: candidate.recording.lastHeartbeatAt.toISOString(),
+    lastHeartbeatAt: lastHeartbeatAt.toISOString(),
   });
 
   res.json({ ok: true });
@@ -420,5 +348,4 @@ module.exports = {
   submitExam,
   logViolation,
   recordingHeartbeat,
-  finalizeSubmission,
 };

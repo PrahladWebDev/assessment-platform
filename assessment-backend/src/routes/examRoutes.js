@@ -1,5 +1,6 @@
 const router = require('express').Router();
 const { requireAdmin } = require('../middleware/auth');
+const { requireExamAccess } = require('../middleware/examAccess');
 const {
   createExam,
   listExams,
@@ -14,6 +15,7 @@ const { getReportData, getQuestionAnalysis, downloadXlsx, downloadPdf } = requir
 const { getCandidateSubmission, gradeAnswer, downloadAnswerFile } = require('../controllers/submissionController');
 
 router.use(requireAdmin);
+router.param('id', requireExamAccess);
 
 router.post('/', createExam);
 router.get('/', listExams);

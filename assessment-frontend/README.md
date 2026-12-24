@@ -7,7 +7,8 @@ Vue 3 + Vite app for the candidate exam-taking flow. Talks to the Slice 1 backen
 
 - **Token entry** — candidate pastes their one-time exam link/token, no login
 - **Exam view** — question navigator, per-type renderers (MCQ/multi-select/true-false,
-  subjective/fill-in-blank, coding, file upload), autosave (debounced 800ms per question)
+  subjective/fill-in-blank, coding, file upload), autosave (debounced 800ms per question, retried with
+  a visible warning if it fails, restored after a refresh)
 - **Coding editor** — real Monaco editor (syntax highlighting, autocomplete) with language
   switch (only swaps in the starter template if you haven't typed anything), "Run code"
   against visible test cases only, results shown per case without ever exposing the hidden
@@ -61,8 +62,6 @@ Both build on top of this same design system as separate slices.
 
 ## Known trade-offs to revisit before production
 
-- Autosave failures are currently silent (by design, so typing is never blocked) — worth
-  adding a small "not saved" indicator so candidates get some signal if their connection drops.
 - Segment rotation stops and restarts `MediaRecorder` every 60s, which causes a sub-second
   gap between segments. Fine for review purposes; if gapless recording matters, look at
   `MediaRecorder`'s `timeslice` option with continuous chunk upload instead of stop/restart.

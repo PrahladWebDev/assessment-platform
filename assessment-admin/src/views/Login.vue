@@ -28,8 +28,12 @@ async function submit() {
   }
 }
 
-const DEMO_EMAIL = 'admin@example.com';
-const DEMO_PASSWORD = 'StrongPassword123!';
+// Optional demo login, shown only when both are set at build time. They are visible to
+// anyone who opens this page, so never use a real (or superadmin) account: every admin can
+// read the whole question bank, answers included.
+const DEMO_EMAIL = import.meta.env.VITE_DEMO_EMAIL;
+const DEMO_PASSWORD = import.meta.env.VITE_DEMO_PASSWORD;
+const hasDemo = !!(DEMO_EMAIL && DEMO_PASSWORD);
 
 function fillDemoCredentials() {
   email.value = DEMO_EMAIL;
@@ -70,6 +74,7 @@ function fillDemoCredentials() {
             </v-btn>
           </v-form>
 
+          <template v-if="hasDemo">
           <v-divider class="my-5" />
 
           <div class="text-caption text-medium-emphasis mb-2">
@@ -88,6 +93,7 @@ function fillDemoCredentials() {
               <span class="text-medium-emphasis">{{ DEMO_EMAIL }} · {{ DEMO_PASSWORD }}</span>
             </div>
           </v-chip>
+          </template>
         </v-card>
       </v-col>
     </v-row>

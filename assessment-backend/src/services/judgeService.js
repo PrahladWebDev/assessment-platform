@@ -1,4 +1,4 @@
-const { executeCode } = require('./compilerService');
+const { executeCode, CompilerError } = require('./compilerService');
 
 /**
  * Normalizes output before comparison: trims trailing whitespace on each line and
@@ -30,7 +30,8 @@ function normalize(output) {
  * enough to run through the same executeCode() sandbox used for candidate code.
  *
  * A checker that errors, times out, or doesn't print a recognizable verdict is treated
- * as FAIL — a broken checker must never silently award marks.
+ * as FAIL — a broken checker must never silently award marks. An unreachable compiler
+ * service is not the checker's fault, so that is thrown for the caller to handle.
  */
 async function runCustomChecker({ language, version, checkerCode, input, expected, actual }) {
   const stdin = JSON.stringify({ input: input || '', expected: expected || '', actual: actual || '' });
@@ -43,7 +44,8 @@ async function runCustomChecker({ language, version, checkerCode, input, expecte
       checkerStdout: result.stdout,
       checkerStderr: result.stderr,
     };
-  } catch {
+  } catch (err) {
+    if (err instanceof CompilerError && err.code !== 'TIMEOUT') throw err;
     return { passed: false, checkerStdout: '', checkerStderr: 'Checker execution failed.' };
   }
 }
@@ -95,8 +97,11 @@ async function runAgainstTestCase({ language, version, code, testCase, customChe
  * Runs code against ALL of a question's test cases (visible + hidden) and computes
  * a score. Used on final submit. For "Run Code" (visible-only, no scoring) use
  * runAgainstTestCase directly per-visible-case from the controller instead.
+ *
+ * Throws CompilerError if the code couldn't be judged at all. With `timeoutFailsTestCase`
+ * a timeout counts as a failed test case instead.
  */
-async function scoreCodingAnswer({ language, version, code, question }) {
+async function scoreCodingAnswer({ language, version, code, question, timeoutFailsTestCase = false }) {
   const testCases = question.testCases || [];
   const results = [];
 
@@ -110,6 +115,9 @@ async function scoreCodingAnswer({ language, version, code, question }) {
       code,
       testCase: tc,
       customCheckerCode: question.customCheckerCode || null,
+    }).catch((err) => {
+      if (!timeoutFailsTestCase || err.code !== 'TIMEOUT') throw err;
+      return { testCaseId: tc._id, isHidden: tc.isHidden, passed: false, stderr: err.message };
     });
     results.push(r);
   }

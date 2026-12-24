@@ -54,10 +54,15 @@ const props = defineProps({
 });
 const emit = defineEmits(['update:modelValue']);
 
-const languages = computed(() => props.question.starterCode.map((s) => s.language));
+// The server refuses languages the question doesn't allow, so don't offer them.
+const languages = computed(() => {
+  const all = props.question.starterCode.map((s) => s.language);
+  const allowed = props.question.allowedLanguages || [];
+  return allowed.length ? all.filter((l) => allowed.includes(l)) : all;
+});
 
 const language = ref(
-  props.modelValue.language || props.question.allowedLanguages?.[0] || languages.value[0] || ''
+  props.modelValue.language || languages.value[0] || ''
 );
 const code = ref(props.modelValue.code || starterFor(language.value));
 
@@ -109,10 +114,10 @@ function onLanguageChange(lang) {
   if (editor) monaco.editor.setModelLanguage(editor.getModel(), monacoLangFor(lang));
 }
 
-watch(
-  [code, language],
-  ([c, l]) => emit('update:modelValue', { code: c, language: l }),
-  { immediate: true }
+// Only real edits are reported: just opening a question must not save its starter code as
+// an answer, and untouched starter code counts as unanswered.
+watch([code, language], ([c, l]) =>
+  emit('update:modelValue', { code: c === starterFor(l) ? '' : c, language: l })
 );
 
 const running = ref(false);

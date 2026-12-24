@@ -43,6 +43,10 @@ module.exports = {
   // string as "allow any origin" — an array containing "*" would NOT match.
   corsOrigin: parseCorsOrigin(process.env.CORS_ORIGIN),
 
+  // How long after the deadline a last autosave or submit is still accepted, to allow for
+  // slow connections. After that the server submits whatever was saved.
+  submitGraceSeconds: parseInt(process.env.SUBMIT_GRACE_SECONDS || '30', 10),
+
   redisUrl: process.env.REDIS_URL || null,
   reportCacheTtlSeconds: parseInt(process.env.REPORT_CACHE_TTL_SECONDS || '15', 10),
 

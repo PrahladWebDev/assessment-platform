@@ -5,7 +5,7 @@ const examSchema = new mongoose.Schema(
     title: { type: String, required: true, trim: true },
     description: { type: String, default: '' },
     questions: [{ type: mongoose.Schema.Types.ObjectId, ref: 'Question' }],
-    durationMinutes: { type: Number, required: true },
+    durationMinutes: { type: Number, required: true, min: 1 },
     startsAt: { type: Date },
     endsAt: { type: Date },
     totalMarks: { type: Number, default: 0 },

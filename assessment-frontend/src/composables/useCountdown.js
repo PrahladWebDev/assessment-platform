@@ -1,12 +1,15 @@
-import { ref, computed, onBeforeUnmount } from 'vue';
+import { ref, computed } from 'vue';
 
 /**
  * Drives the exam countdown. `endsAt` is an absolute Date computed once from
  * server-provided startedAt + durationMinutes, so the timer survives page
- * refreshes and can't be extended by fiddling with client clock/localStorage.
+ * refreshes. `clockOffsetMs` (server time minus local time) corrects for a wrong clock on
+ * the candidate's machine; the server enforces the deadline itself either way.
+ * Call `stop()` when done — this is created after an await, too late for lifecycle hooks.
  */
-export function useCountdown(endsAt, onExpire) {
-  const now = ref(Date.now());
+export function useCountdown(endsAt, clockOffsetMs, onExpire) {
+  const serverNow = () => Date.now() + clockOffsetMs;
+  const now = ref(serverNow());
   let intervalId = null;
 
   const remainingMs = computed(() => Math.max(0, endsAt.getTime() - now.value));
@@ -30,7 +33,7 @@ export function useCountdown(endsAt, onExpire) {
 
   let expired = false;
   intervalId = setInterval(() => {
-    now.value = Date.now();
+    now.value = serverNow();
     if (!expired && remainingMs.value <= 0) {
       expired = true;
       clearInterval(intervalId);
@@ -38,7 +41,7 @@ export function useCountdown(endsAt, onExpire) {
     }
   }, 1000);
 
-  onBeforeUnmount(() => clearInterval(intervalId));
+  const stop = () => clearInterval(intervalId);
 
-  return { remainingMs, remainingSeconds, label, severity };
+  return { stop, remainingMs, remainingSeconds, label, severity };
 }

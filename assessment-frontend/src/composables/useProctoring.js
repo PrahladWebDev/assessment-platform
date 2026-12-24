@@ -1,4 +1,4 @@
-import { ref, onBeforeUnmount } from 'vue';
+import { ref } from 'vue';
 import proctoringApi from '../api/proctoringApi';
 
 const SEGMENT_MS = 60_000; // upload a recording segment every 60s, bounding memory and data loss on crash
@@ -8,6 +8,7 @@ const HEARTBEAT_MS = 10_000; // tell the admin dashboard "still actually recordi
  * Wires up webcam/screen recording and violation detection for an exam session.
  * `config` is exam.proctoring from the backend: { webcam, screenShare, fullscreenRequired, maxViolations }.
  * `onAutoSubmitted` fires if a violation call reports the server auto-submitted the exam.
+ * The caller must call `stopAll()` when it unmounts.
  */
 export function useProctoring(token, config, onAutoSubmitted) {
   const webcamGranted = ref(false);
@@ -270,8 +271,6 @@ export function useProctoring(token, config, onAutoSubmitted) {
     [webcamStream, screenStream].forEach((s) => s?.getTracks().forEach((t) => t.stop()));
     if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
   }
-
-  onBeforeUnmount(stopAll);
 
   return { start, stopAll, webcamGranted, screenGranted, violationCount, lastWarning, setupError };
 }
