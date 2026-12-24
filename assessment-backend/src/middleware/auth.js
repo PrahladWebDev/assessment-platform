@@ -23,4 +23,12 @@ async function requireAdmin(req, res, next) {
   }
 }
 
-module.exports = { requireAdmin };
+/** Use after requireAdmin. */
+function requireSuperadmin(req, res, next) {
+  if (req.user.role !== 'superadmin') {
+    return res.status(403).json({ message: 'Only a superadmin can do this.' });
+  }
+  next();
+}
+
+module.exports = { requireAdmin, requireSuperadmin };

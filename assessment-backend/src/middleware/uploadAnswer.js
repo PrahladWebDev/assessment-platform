@@ -27,7 +27,7 @@ const upload = multer({
   fileFilter: (req, file, cb) => {
     const allowedExt = /\.(pdf|docx?|xlsx?|pptx?|txt|zip|png|jpe?g|csv|json|ipynb)$/i;
     if (!allowedExt.test(file.originalname)) {
-      return cb(new Error('Unsupported file type for a file-upload answer.'));
+      return cb(Object.assign(new Error('Unsupported file type for a file-upload answer.'), { status: 400 }));
     }
     cb(null, true);
   },

@@ -2,6 +2,7 @@ const { Server } = require('socket.io');
 const jwt = require('jsonwebtoken');
 const env = require('../config/env');
 const User = require('../models/User');
+const { findAccessibleExam } = require('../middleware/examAccess');
 
 let io = null;
 
@@ -41,11 +42,22 @@ function initSocket(httpServer) {
   });
 
   admin.on('connection', (socket) => {
-    socket.on('join-exam', (examId) => {
-      if (typeof examId === 'string') socket.join(`exam:${examId}`);
+    // `wanted` settles a leave that arrives while the join's access check is still running.
+    const wanted = new Set();
+    socket.on('join-exam', async (examId) => {
+      if (typeof examId !== 'string') return;
+      wanted.add(examId);
+      try {
+        const exam = await findAccessibleExam(socket.user, examId);
+        if (exam && wanted.has(examId)) socket.join(`exam:${examId}`);
+      } catch (err) {
+        console.error('[socket] join-exam failed:', err.message);
+      }
     });
     socket.on('leave-exam', (examId) => {
-      if (typeof examId === 'string') socket.leave(`exam:${examId}`);
+      if (typeof examId !== 'string') return;
+      wanted.delete(examId);
+      socket.leave(`exam:${examId}`);
     });
   });
 

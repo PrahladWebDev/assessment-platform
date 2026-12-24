@@ -125,10 +125,13 @@ async function save() {
       title: form.title,
       description: form.description,
       durationMinutes: Number(form.durationMinutes),
-      startsAt: form.startsAt || null,
-      endsAt: form.endsAt || null,
+      // The inputs hold local time without a zone; send an exact moment, or the server
+      // would read it in its own time zone.
+      startsAt: form.startsAt ? new Date(form.startsAt).toISOString() : null,
+      endsAt: form.endsAt ? new Date(form.endsAt).toISOString() : null,
       negativeMarking: form.negativeMarking,
       status: form.status,
+      questions: attachedQuestions.value.map((q) => q._id),
       proctoring: {
         ...form.proctoring,
         maxViolations: Number(form.proctoring.maxViolations),
@@ -143,7 +146,6 @@ async function save() {
       examId = created._id;
     }
 
-    await examsApi.attachQuestions(examId, attachedQuestions.value.map((q) => q._id));
     router.push(`/exams/${examId}`);
   } catch (err) {
     error.value = err.response?.data?.message || 'Could not save the exam.';
@@ -169,6 +171,7 @@ async function sendInvites() {
   try {
     inviteResult.value = await examsApi.inviteCandidates(props.id, candidates);
     candidateSheet.value = '';
+    if (form.status === 'draft') form.status = 'active'; // the server publishes on first invite
   } catch (err) {
     inviteError.value = err.response?.data?.message || 'Could not invite candidates.';
   } finally {

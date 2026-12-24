@@ -1,7 +1,7 @@
 const router = require('express').Router();
 const rateLimit = require('express-rate-limit');
 const { register, login, me } = require('../controllers/authController');
-const { requireAdmin } = require('../middleware/auth');
+const { requireAdmin, requireSuperadmin } = require('../middleware/auth');
 
 // Login brute-force protection — was completely unrated before, meaning an attacker
 // could try unlimited passwords against any known admin email. 10 attempts per 15
@@ -23,9 +23,9 @@ router.post('/login', loginLimiter, login);
 // access to every exam, candidate recording, and question bank. The very first admin
 // account is created via `npm run seed:admin` (see the deployment guide), not through
 // this route, so gating it behind an existing admin's token doesn't break bootstrapping
-// — it just means only an already-logged-in admin can invite more admins, matching what
-// the controller's own comment always said was intended.
-router.post('/register', requireAdmin, register);
+// — it just means only a logged-in superadmin (which is what seed:admin creates) can add
+// more admins, matching what the controller's own comment always said was intended.
+router.post('/register', requireAdmin, requireSuperadmin, register);
 router.get('/me', requireAdmin, me);
 
 module.exports = router;

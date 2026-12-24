@@ -4,6 +4,7 @@ const fs = require('fs');
 const Recording = require('../models/Recording');
 const Candidate = require('../models/Candidate');
 const { UPLOAD_ROOT } = require('../middleware/uploadRecording');
+const { findAccessibleExam } = require('../middleware/examAccess');
 
 // POST /api/exam/:token/recordings  (multipart: file, type, startedAt, endedAt)
 // Candidate-facing. Called once per recording segment when MediaRecorder stops
@@ -17,6 +18,7 @@ const uploadRecording = asyncHandler(async (req, res) => {
     throw new Error('No recording file received.');
   }
   if (!['webcam', 'screen', 'audio'].includes(type)) {
+    fs.rmSync(req.file.path, { force: true });
     res.status(400);
     throw new Error('type must be webcam, screen, or audio.');
   }
@@ -53,7 +55,7 @@ const listRecordingsForCandidate = asyncHandler(async (req, res) => {
 // GET /api/recordings/:id/download  (admin)
 const downloadRecording = asyncHandler(async (req, res) => {
   const recording = await Recording.findById(req.params.id);
-  if (!recording) {
+  if (!recording || !(await findAccessibleExam(req.user, recording.exam))) {
     res.status(404);
     throw new Error('Recording not found.');
   }

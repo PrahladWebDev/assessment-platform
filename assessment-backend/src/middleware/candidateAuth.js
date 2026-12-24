@@ -1,76 +1,98 @@
+const asyncHandler = require('express-async-handler');
 const Candidate = require('../models/Candidate');
-const Exam = require('../models/Exam');
+const { FINISHED_STATUSES, isTimeUp, finalizeSubmission } = require('../services/submissionService');
+
+// The final recording segments are uploaded just after submission; this is how long
+// that stays possible.
+const RECORDING_UPLOAD_WINDOW_MS = 10 * 60 * 1000;
 
 /**
  * Candidates never log in with a username/password. Their access token (from the
- * one-time exam link, e.g. /exam/:token) is the credential. This middleware resolves
- * it and attaches req.candidate + req.exam, and enforces basic exam-window checks.
+ * one-time exam link, e.g. /exam/:token) is the credential. Attaches req.candidate and
+ * req.exam, or sends the error response and returns false.
  */
-async function requireCandidateToken(req, res, next) {
-  const token = req.params.token || req.headers['x-candidate-token'];
-  if (!token) {
-    return res.status(401).json({ message: 'Missing exam access token.' });
-  }
-
-  const candidate = await Candidate.findOne({ accessToken: token }).populate('exam');
+async function resolveCandidate(req, res) {
+  const candidate = await Candidate.findOne({ accessToken: String(req.params.token) }).populate('exam');
   if (!candidate) {
-    return res.status(404).json({ message: 'Invalid exam link.' });
+    res.status(404).json({ message: 'Invalid exam link.' });
+    return false;
   }
-
-  const exam = candidate.exam;
-  if (!exam) {
-    return res.status(404).json({ message: 'Exam no longer exists.' });
+  if (!candidate.exam) {
+    res.status(404).json({ message: 'Exam no longer exists.' });
+    return false;
   }
+  req.candidate = candidate;
+  req.exam = candidate.exam;
+  return true;
+}
 
-  if (['submitted', 'auto_submitted', 'expired'].includes(candidate.status)) {
-    return res.status(403).json({ message: 'This exam has already been completed.' });
-  }
+// `code: EXAM_ENDED` tells the candidate app that the attempt is over, as opposed to a
+// request that failed and is worth retrying.
+const ended = (res, message) => res.status(403).json({ message, code: 'EXAM_ENDED' });
 
+/** Resolves the token and enforces the exam window and the candidate's own time limit. */
+const requireCandidateToken = asyncHandler(async (req, res, next) => {
+  if (!(await resolveCandidate(req, res))) return;
+  const { candidate, exam } = req;
   const now = new Date();
+
+  if (FINISHED_STATUSES.includes(candidate.status)) {
+    ended(res, 'This exam has already been submitted.');
+    return;
+  }
+
+  if (candidate.startedAt) {
+    if (isTimeUp(exam, candidate)) {
+      await finalizeSubmission({ exam, candidate, statusOnFinish: 'auto_submitted' });
+      ended(res, 'Time is up. This exam has already been submitted.');
+      return;
+    }
+    next();
+    return;
+  }
+
+  // Not started yet. Closing an exam only stops new attempts; candidates already inside
+  // keep the time they were given.
   if (exam.startsAt && now < exam.startsAt) {
-    return res.status(403).json({ message: 'This exam has not started yet.' });
+    res.status(403).json({ message: 'This exam has not started yet.' });
+    return;
   }
   if (exam.endsAt && now > exam.endsAt) {
-    candidate.status = 'expired';
-    await candidate.save();
-    return res.status(403).json({ message: 'This exam window has closed.' });
+    await Candidate.updateOne({ _id: candidate._id, status: 'invited' }, { $set: { status: 'expired' } });
+    ended(res, 'This exam window has closed.');
+    return;
   }
-
-  req.candidate = candidate;
-  req.exam = exam;
+  if (exam.status === 'closed') {
+    ended(res, 'This exam is closed.');
+    return;
+  }
   next();
-}
+});
 
 /**
- * Same token resolution as requireCandidateToken, but deliberately WITHOUT the
- * "already completed" (or exam-window) block. Used only for the proctoring routes
- * (recording upload + heartbeat) that must still be able to flush their last few
- * seconds of data in the moments right around submission — whether that's the normal
- * "submit exam" button (server marks the candidate submitted, then the browser stops
- * the recorder and uploads its final segment) or a violation-triggered auto-submit
- * (server marks the candidate auto_submitted immediately, before the client even knows
- * to stop recording). Without this, requireCandidateToken's status check would 403 that
- * final segment and it would silently never reach the admin's recordings list.
+ * For the proctoring routes (recording upload + heartbeat), which must still work in the
+ * moments right after submission so the last recording segment isn't lost — but not
+ * before the exam is started, or indefinitely after it ended.
  */
-async function requireCandidateTokenForProctoring(req, res, next) {
-  const token = req.params.token || req.headers['x-candidate-token'];
-  if (!token) {
-    return res.status(401).json({ message: 'Missing exam access token.' });
-  }
+const requireCandidateTokenForProctoring = asyncHandler(async (req, res, next) => {
+  if (!(await resolveCandidate(req, res))) return;
+  const { candidate, exam } = req;
 
-  const candidate = await Candidate.findOne({ accessToken: token }).populate('exam');
-  if (!candidate) {
-    return res.status(404).json({ message: 'Invalid exam link.' });
+  if (!exam.proctoring?.webcam && !exam.proctoring?.screenShare) {
+    res.status(403).json({ message: 'This exam is not recorded.' });
+    return;
   }
-
-  const exam = candidate.exam;
-  if (!exam) {
-    return res.status(404).json({ message: 'Exam no longer exists.' });
+  const finished = FINISHED_STATUSES.includes(candidate.status);
+  // updatedAt, not submittedAt: a time-up submission is dated to the deadline, which may
+  // be earlier than the moment it was actually closed.
+  const tooLate = finished
+    ? Date.now() - new Date(candidate.updatedAt).getTime() > RECORDING_UPLOAD_WINDOW_MS
+    : isTimeUp(exam, candidate, Date.now() - RECORDING_UPLOAD_WINDOW_MS);
+  if (!candidate.startedAt || tooLate) {
+    ended(res, 'Recordings are no longer accepted for this exam.');
+    return;
   }
-
-  req.candidate = candidate;
-  req.exam = exam;
   next();
-}
+});
 
 module.exports = { requireCandidateToken, requireCandidateTokenForProctoring };

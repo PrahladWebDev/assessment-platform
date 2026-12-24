@@ -62,7 +62,12 @@ async function load() {
 
 async function remove(id) {
   if (!window.confirm('Delete this question? This cannot be undone.')) return;
-  await questionsApi.remove(id);
+  try {
+    await questionsApi.remove(id);
+  } catch (err) {
+    window.alert(err.response?.data?.message || 'Could not delete the question.');
+    return;
+  }
   load();
 }
 

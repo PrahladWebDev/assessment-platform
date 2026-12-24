@@ -27,7 +27,7 @@ const upload = multer({
   fileFilter: (req, file, cb) => {
     const allowed = ['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'video/mp4', 'video/webm'];
     if (!allowed.includes(file.mimetype)) {
-      return cb(new Error('File must be an image (png/jpg/gif/webp) or video (mp4/webm).'));
+      return cb(Object.assign(new Error('File must be an image (png/jpg/gif/webp) or video (mp4/webm).'), { status: 400 }));
     }
     cb(null, true);
   },

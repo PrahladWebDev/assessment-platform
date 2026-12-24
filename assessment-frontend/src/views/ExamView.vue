@@ -1,5 +1,5 @@
 <script setup>
-import { ref, shallowRef, reactive, computed } from 'vue';
+import { ref, shallowRef, reactive, computed, onMounted, onBeforeUnmount } from 'vue';
 import { useRouter } from 'vue-router';
 import examApi from '../api/examApi';
 import { useCountdown } from '../composables/useCountdown';
@@ -85,11 +85,13 @@ async function load() {
     exam.value = data.exam;
     questions.value = data.questions;
 
-    const startedAt = new Date(data.candidate.startedAt || Date.now());
-    const endsAt = new Date(startedAt.getTime() + exam.value.durationMinutes * 60 * 1000);
-    timer.value = useCountdown(endsAt, handleAutoSubmit);
+    for (const { questionId, ...saved } of data.answers) answers[questionId] = saved;
+
+    const clockOffsetMs = new Date(data.serverTime).getTime() - Date.now();
+    timer.value = useCountdown(new Date(data.deadline), clockOffsetMs, handleAutoSubmit);
 
     proctoring = useProctoring(props.token, exam.value.proctoring || {}, handleAutoSubmit);
+    proctoring.violationCount.value = data.candidate.violationCount;
     proctoringReady.value = !proctoringNeeded.value; // nothing to grant → skip straight to exam
   } catch (err) {
     loadError.value = err.response?.data?.message || 'Could not load this exam. Check your link and try again.';
@@ -122,22 +124,62 @@ function answerFor(question) {
   return answers[question._id];
 }
 
-// Debounced autosave: fires 800ms after the candidate stops typing/selecting,
-// per question, so we don't hammer the API on every keystroke.
+// Debounced autosave: fires 800ms after the candidate stops typing/selecting, per
+// question, so we don't hammer the API on every keystroke. A question stays in `unsaved`
+// until the server has its latest content; failed saves are retried and shown on screen.
+const SAVE_DELAY_MS = 800;
+const SAVE_RETRY_MS = 5000;
 const saveTimers = {};
-function scheduleSave(question) {
+const saving = {}; // questionId -> promise of the save in flight
+const unsaved = reactive(new Set());
+const saveFailed = ref(false);
+let finished = false;
+
+const isEnded = (err) => err.response?.data?.code === 'EXAM_ENDED';
+
+function scheduleSave(question, delay = SAVE_DELAY_MS) {
+  if (finished) return;
+  unsaved.add(question._id);
   clearTimeout(saveTimers[question._id]);
-  saveTimers[question._id] = setTimeout(() => doSave(question), 800);
+  saveTimers[question._id] = setTimeout(() => {
+    doSave(question).catch(() => {}); // already handled there
+  }, delay);
 }
 
 async function doSave(question) {
-  const a = answers[question._id];
+  const id = question._id;
+  clearTimeout(saveTimers[id]);
+  // One save at a time per question, so an older one can't land after a newer one.
+  while (saving[id]) await saving[id].catch(() => {});
+  if (!unsaved.has(id)) return;
+
+  unsaved.delete(id); // an edit made while this is in flight adds it back
+  saving[id] = examApi.saveAnswer(props.token, { questionId: id, ...answers[id] });
   try {
-    await examApi.saveAnswer(props.token, { questionId: question._id, ...a });
-  } catch {
-    // Autosave failures are silent by design — the candidate isn't blocked, and the
-    // next successful autosave (or final submit) will carry the latest answer.
+    await saving[id];
+    saveFailed.value = false;
+  } catch (err) {
+    // Refused for good (e.g. the question was removed from the exam): retrying can't help
+    // and must not keep the candidate from submitting the rest.
+    if ([400, 404].includes(err.response?.status)) return;
+    unsaved.add(id);
+    if (isEnded(err)) {
+      finish();
+    } else {
+      saveFailed.value = true;
+      scheduleSave(question, SAVE_RETRY_MS);
+    }
+    throw err;
+  } finally {
+    delete saving[id];
   }
+}
+
+// Sends everything not yet saved. Rejects if any of it could not be saved.
+async function flushSaves() {
+  await Promise.all(
+    questions.value.filter((q) => unsaved.has(q._id) || saving[q._id]).map((q) => doSave(q))
+  );
 }
 
 function onMcqChange(question, val) {
@@ -179,36 +221,59 @@ function confirmSubmit() {
   if (window.confirm(msg)) doSubmit(false);
 }
 
+let autoSubmitDue = false;
 async function doSubmit(isAuto) {
-  if (submitting.value) return;
+  if (isAuto) autoSubmitDue = true;
+  if (submitting.value || finished) return;
   submitting.value = true;
   submitError.value = '';
   try {
-    // Stop the recorder (and wait for its final segment to finish uploading) BEFORE
-    // telling the server the exam is submitted — once the server marks this candidate
-    // submitted, any late recording upload would otherwise be rejected as coming from
-    // an already-completed candidate, and that last segment would silently never reach
-    // the admin's recordings list.
-    await proctoring?.stopAll();
     try {
-      await examApi.submitExam(props.token);
+      await flushSaves();
     } catch (err) {
-      // A violation-triggered auto-submit can finalize this on the server before this
-      // call lands (see logViolation on the backend). Treat "already submitted" as
-      // success rather than an error that retries forever.
-      const alreadyDone = err.response?.status === 403 && /already/i.test(err.response?.data?.message || '');
-      if (!alreadyDone) throw err;
+      // Never hand in an exam the candidate believes contains their latest edits when it
+      // doesn't. Once time is up, though, an answer the server refuses can't hold it back.
+      if (!isEnded(err) && !(isAuto && err.response)) throw err;
     }
-    router.push({ name: 'submitted', params: { token: props.token } });
+    if (!finished) {
+      await examApi.submitExam(props.token).catch((err) => {
+        // Already finalized by the server (time up, or too many violations).
+        if (!isEnded(err)) throw err;
+      });
+      finish();
+    }
   } catch (err) {
     submitError.value = isAuto
       ? 'Time is up but we could not reach the server to submit automatically. Please check your connection — we will keep retrying.'
-      : err.response?.data?.message || 'Could not submit. Please try again.';
-    if (isAuto) setTimeout(() => doSubmit(true), 5000); // keep retrying on auto-submit
+      : err.response?.data?.message || 'Could not submit. Please check your connection and try again.';
   } finally {
     submitting.value = false;
+    // Also covers time running out while a manual submit was failing.
+    if (autoSubmitDue && !finished) setTimeout(() => doSubmit(true), SAVE_RETRY_MS);
   }
 }
+
+// The exam is over on the server. Recording is stopped only now, so a failed submit never
+// leaves the candidate working unrecorded; the server still accepts the final segment.
+async function finish() {
+  if (finished) return;
+  finished = true;
+  submitting.value = true;
+  timer.value?.stop();
+  Object.values(saveTimers).forEach(clearTimeout);
+  await proctoring?.stopAll();
+  router.push({ name: 'submitted', params: { token: props.token } });
+}
+
+function warnBeforeLeaving(e) {
+  if (!finished && unsaved.size > 0) e.preventDefault();
+}
+onMounted(() => window.addEventListener('beforeunload', warnBeforeLeaving));
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', warnBeforeLeaving);
+  timer.value?.stop();
+  proctoring?.stopAll();
+});
 </script>
 
 <template>
@@ -259,6 +324,9 @@ async function doSubmit(isAuto) {
         :answered-ids="answeredIds"
         @select="selectQuestion"
       />
+      <p v-if="saveFailed" class="submit-error" role="alert">
+        Your latest changes are not saved yet. Check your connection — we will keep retrying.
+      </p>
       <button class="submit-btn" :disabled="submitting" @click="confirmSubmit">
         {{ submitting ? 'Submitting…' : 'Submit exam' }}
       </button>

@@ -30,6 +30,7 @@ async function buildReportRows(examId) {
       marksAwarded: awarded,
       marksPossible: possible,
       percentage,
+      gradingStatus: sub?.gradingStatus || null,
       timeSpentMin,
       violationCount: c.violationCount,
       submittedAt: c.submittedAt ? new Date(c.submittedAt).toISOString() : '',
@@ -97,6 +98,11 @@ async function buildQuestionAnalysis(examId) {
     .sort((a, b) => (a.passRate ?? 101) - (b.passRate ?? 101));
 }
 
+// Excel rejects these characters in sheet names, and names over 31 characters.
+function sheetName(title) {
+  return title.replace(/[\\/?*[\]:]/g, ' ').slice(0, 31).trim() || 'Report';
+}
+
 async function buildXlsxReport(examId, examTitle) {
   const rows = await buildReportRows(examId);
   const worksheet = XLSX.utils.json_to_sheet(
@@ -118,7 +124,7 @@ async function buildXlsxReport(examId, examTitle) {
   ];
 
   const workbook = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(workbook, worksheet, examTitle.slice(0, 31) || 'Report');
+  XLSX.utils.book_append_sheet(workbook, worksheet, sheetName(examTitle));
   return XLSX.write(workbook, { type: 'buffer', bookType: 'xlsx' });
 }
 

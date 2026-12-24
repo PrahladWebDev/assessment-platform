@@ -34,8 +34,6 @@ export const examsApi = {
   create: (data) => api.post('/exams', data).then((r) => r.data),
   update: (id, data) => api.put(`/exams/${id}`, data).then((r) => r.data),
   remove: (id) => api.delete(`/exams/${id}`),
-  attachQuestions: (id, questionIds) =>
-    api.post(`/exams/${id}/questions`, { questionIds }).then((r) => r.data),
   inviteCandidates: (id, candidates) =>
     api.post(`/exams/${id}/candidates`, { candidates }).then((r) => r.data),
   listCandidates: (id) => api.get(`/exams/${id}/candidates`).then((r) => r.data),

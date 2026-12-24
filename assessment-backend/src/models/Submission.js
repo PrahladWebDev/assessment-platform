@@ -57,10 +57,17 @@ const submissionSchema = new mongoose.Schema(
     totalMarksPossible: { type: Number, default: 0 },
     submittedAt: { type: Date },
     isFinal: { type: Boolean, default: false },
+    // Grading runs in the background after submission. Unset until then (and on
+    // submissions graded before this field existed, which count as complete).
+    gradingStatus: { type: String, enum: ['pending', 'complete'] },
+    gradingAttempts: { type: Number, default: 0 },
   },
-  { timestamps: true }
+  // The background grader and an admin grading by hand can save the same submission;
+  // a stale save must fail (and be retried) instead of overwriting the other's marks.
+  { timestamps: true, optimisticConcurrency: true }
 );
 
 submissionSchema.index({ exam: 1, candidate: 1 }, { unique: true });
+submissionSchema.index({ gradingStatus: 1 });
 
 module.exports = mongoose.model('Submission', submissionSchema);

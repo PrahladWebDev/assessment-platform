@@ -14,4 +14,6 @@ const recordingSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+recordingSchema.index({ candidate: 1 });
+
 module.exports = mongoose.model('Recording', recordingSchema);

@@ -12,7 +12,7 @@ function signToken(user) {
 // POST /api/auth/register  (intended for initial setup / superadmin-invited admins only)
 const register = asyncHandler(async (req, res) => {
   const { name, email, password } = req.body;
-  if (!name || !email || !password) {
+  if (![name, email, password].every((v) => typeof v === 'string' && v.trim())) {
     res.status(400);
     throw new Error('name, email and password are required.');
   }
@@ -35,13 +35,13 @@ const register = asyncHandler(async (req, res) => {
 // POST /api/auth/login
 const login = asyncHandler(async (req, res) => {
   const { email, password } = req.body;
-  if (!email || !password) {
+  if (typeof email !== 'string' || typeof password !== 'string' || !email || !password) {
     res.status(400);
     throw new Error('email and password are required.');
   }
 
   const user = await User.findOne({ email: email.toLowerCase() });
-  if (!user || !(await user.comparePassword(password))) {
+  if (!user || !user.isActive || !(await user.comparePassword(password))) {
     res.status(401);
     throw new Error('Invalid credentials.');
   }

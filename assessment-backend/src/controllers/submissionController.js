@@ -7,6 +7,7 @@ const Submission = require('../models/Submission');
 const Question = require('../models/Question');
 const { emitCandidateUpdate } = require('../realtime/socket');
 const { invalidateReportCache } = require('../services/reportCache');
+const { hasContent, sumMarks, updateSubmission } = require('../services/submissionService');
 const { UPLOAD_ROOT } = require('../middleware/uploadAnswer');
 
 /**
@@ -20,7 +21,7 @@ const getCandidateSubmission = asyncHandler(async (req, res) => {
 
   const [exam, candidate, submission] = await Promise.all([
     Exam.findById(examId),
-    Candidate.findById(candidateId).select('-accessToken'),
+    Candidate.findOne({ _id: candidateId, exam: examId }).select('-accessToken'),
     Submission.findOne({ exam: examId, candidate: candidateId }),
   ]);
 
@@ -66,7 +67,9 @@ const getCandidateSubmission = asyncHandler(async (req, res) => {
       isCorrect: a.isCorrect,
       feedback: a.feedback,
       gradedAt: a.gradedAt,
-      needsManualGrading: ['subjective', 'file_upload'].includes(a.type) && a.isCorrect === null,
+      // Covers subjective/file_upload, plus anything the auto-grader had to give up on
+      // (blank answer key, code the compiler service could never run).
+      needsManualGrading: submission.gradingStatus !== 'pending' && a.isCorrect === null && hasContent(a),
     };
   });
 
@@ -78,14 +81,15 @@ const getCandidateSubmission = asyncHandler(async (req, res) => {
       totalMarksPossible: submission.totalMarksPossible,
       submittedAt: submission.submittedAt,
       isFinal: submission.isFinal,
+      gradingStatus: submission.gradingStatus || 'complete',
     },
     answers,
   });
 });
 
 // POST /api/exams/:id/candidates/:candidateId/submission/grade
-// { questionId, marksAwarded, feedback } — manual grading for subjective / file_upload
-// answers the auto-grader deliberately leaves untouched. Recomputes the submission total
+// { questionId, marksAwarded, feedback } — manual grading for the answers the
+// auto-grader leaves to a human, or to override one it graded. Recomputes the submission total
 // so the report/report-export never disagrees with what a grader has entered.
 const gradeAnswer = asyncHandler(async (req, res) => {
   const { id: examId, candidateId } = req.params;
@@ -119,27 +123,30 @@ const gradeAnswer = asyncHandler(async (req, res) => {
   }
 
   const clamped = Math.max(0, Math.min(Number(marksAwarded) || 0, question.marks));
-  const previousMarks = answer.marksAwarded || 0;
 
-  answer.marksAwarded = clamped;
-  answer.isCorrect = clamped >= question.marks; // full marks = correct, anything else = partial/incorrect
-  answer.feedback = feedback || '';
-  answer.gradedAt = new Date();
-  answer.gradedBy = req.user._id;
+  const saved = await updateSubmission({ _id: submission._id }, (doc) => {
+    const target = doc.answers.find((a) => String(a.question) === String(questionId));
+    target.marksAwarded = clamped;
+    target.isCorrect = clamped >= question.marks; // full marks = correct, anything else = partial/incorrect
+    target.feedback = feedback || '';
+    target.gradedAt = new Date();
+    target.gradedBy = req.user._id;
+    doc.totalMarksAwarded = sumMarks(doc.answers);
+  });
+  if (!saved) {
+    res.status(404);
+    throw new Error('No submission found for this candidate.');
+  }
 
-  submission.totalMarksAwarded =
-    Math.round((submission.totalMarksAwarded - previousMarks + clamped) * 100) / 100;
-
-  await submission.save();
   await invalidateReportCache(examId);
   emitCandidateUpdate(examId, 'graded', {
     candidateId,
     questionId,
     marksAwarded: clamped,
-    totalMarksAwarded: submission.totalMarksAwarded,
+    totalMarksAwarded: saved.totalMarksAwarded,
   });
 
-  res.json({ graded: true, marksAwarded: clamped, totalMarksAwarded: submission.totalMarksAwarded });
+  res.json({ graded: true, marksAwarded: clamped, totalMarksAwarded: saved.totalMarksAwarded });
 });
 
 // GET /api/exams/:id/candidates/:candidateId/submission/answers/:questionId/download  (admin)
